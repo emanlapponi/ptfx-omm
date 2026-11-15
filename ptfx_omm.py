@@ -32,6 +32,7 @@ import wave
 import webbrowser
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))  # ptfx-omm (ptfx_omm.py, host.c)
 SDK_DIR = os.environ.get("PTFX_SDK") or os.path.normpath(
@@ -45,6 +46,7 @@ FLAG_MONO = 0x0008
 MK66_LIMIT = 32768
 IMX_LIMIT = 131072
 SCRATCH_LIMIT = 655360
+SEC_BYTES = 232 * 1024  # device secondary-sample buffer: [512 KB .. 744 KB]
 CACHE_DIR = os.path.join(tempfile.gettempdir(), "ptfx-omm")
 
 # Shared by the request handler; set by create_app().
@@ -90,6 +92,35 @@ def downmix(chans):
     a, b = chans
     n = min(len(a), len(b))
     return [array.array("h", ((a[i] + b[i]) // 2 for i in range(n)))]
+
+
+def decode_secondary(path):
+    """Decode a picked WAV into the device's secondary-sample buffer format:
+    interleaved int16, truncated to SEC_BYTES like PtfxLoader does.
+    shortcut: PCM only (8/16/24/32-bit) — 32-bit float WAVs are rejected."""
+    w = wave.open(path, "rb")
+    nch, width, frames = w.getnchannels(), w.getsampwidth(), w.getnframes()
+    raw = w.readframes(frames)
+    w.close()
+    if nch not in (1, 2):
+        raise ValueError("need a mono/stereo WAV")
+    max_frames = SEC_BYTES // (nch * 2)
+    truncated = frames > max_frames
+    if truncated:
+        frames, raw = max_frames, raw[:max_frames * nch * width]
+    if width == 2:
+        pcm = array.array("h")
+        pcm.frombytes(raw)
+    elif width == 1:
+        pcm = array.array("h", ((b - 128) << 8 for b in raw))
+    elif width == 3:
+        pcm = array.array("h", (int.from_bytes(raw[i:i + 3], "little", signed=True) >> 8
+                                for i in range(0, len(raw) - 2, 3)))
+    elif width == 4:
+        pcm = array.array("h", (v[0] >> 16 for v in struct.iter_unpack("<i", raw)))
+    else:
+        raise ValueError(f"unsupported {width * 8}-bit WAV")
+    return pcm.tobytes(), frames, nch, truncated
 
 
 def upmix(chans):
@@ -168,11 +199,94 @@ def size_check(plugin):
     return msg
 
 
+def param_ext(index):
+    params = APP["plugin"]["params"]
+    return (params[index].get("unit") or "").strip().lower() if index < len(params) else ""
+
+
+def store_param_file(index, name, raw):
+    """Mirror a firmware file pick: keep the path for get_selected_file_path()
+    and pre-decode a .wav into the single device-wide secondary sample buffer."""
+    ext = param_ext(index)
+    in_dir = os.path.join(APP["dir"].name, "in")
+    os.makedirs(in_dir, exist_ok=True)
+    name = os.path.basename(name or f"param{index}{ext or '.bin'}")
+    path = os.path.join(in_dir, f"param{index}_{name}")
+    with open(path, "wb") as f:
+        f.write(raw)
+    entry = {"path": path, "ok": True}
+    APP["files"][index] = entry
+    res = {"name": name, "ok": True}
+    if ext in ("", ".wav"):
+        APP["sec"] = None
+        try:
+            pcm, frames, nch, truncated = decode_secondary(path)
+        except Exception as e:  # firmware reports a failed load as value 0.0
+            entry["ok"] = False
+            res.update(ok=False, error=str(e))
+            return res
+        sec = os.path.join(APP["dir"].name, "sec.pcm")
+        with open(sec, "wb") as f:
+            f.write(pcm)
+        APP["sec"] = {"path": sec, "frames": frames, "channels": nch}
+        res.update(frames=frames, channels=nch, truncated=truncated)
+    return res
+
+
+def resolve_save(index, name):
+    """Point a PARAM_SAVE_FILE slot at a real path inside the app's out dir."""
+    if not 0 <= index < 12 or not str(name).strip():
+        return
+    ext = param_ext(index)
+    name = os.path.basename(str(name).strip())
+    if ext and not name.lower().endswith(ext):
+        name += ext
+    out_dir = os.path.join(APP["dir"].name, "out")
+    os.makedirs(out_dir, exist_ok=True)
+    APP["saves"][index] = os.path.join(out_dir, name)
+
+
+def run_values(values):
+    """File params follow the picks, not the UI: the firmware sends 1.0 once a
+    path is confirmed (0.0 when a .wav failed to decode) and 0.0 before that."""
+    out = []
+    for i, p in enumerate(APP["plugin"]["params"]):
+        if p["type"] == "w":
+            f = APP["files"].get(i)
+            out.append(1.0 if f and f["ok"] else 0.0)
+        elif p["type"] == "s":
+            out.append(1.0 if i in APP["saves"] else 0.0)
+        else:
+            out.append(values[i] if i < len(values) else float(p["default"]))
+    return out
+
+
+def file_args():
+    args = []
+    for index, f in sorted(APP["files"].items()):
+        args += ["--file", str(index), f["path"]]
+    for index, path in sorted(APP["saves"].items()):
+        args += ["--file", str(index), path]
+    sec = APP["sec"]
+    if sec:
+        args += ["--sec", sec["path"], str(sec["frames"]), str(sec["channels"])]
+    return args
+
+
+def written_files():
+    out_dir = os.path.join(APP["dir"].name, "out")
+    if not os.path.isdir(out_dir):
+        return []
+    return [{"name": n, "size": os.path.getsize(os.path.join(out_dir, n))}
+            for n in sorted(os.listdir(out_dir))]
+
+
 def run_host(plugin, binary, values, rate, in_chans, out_len, mono):
     in_len = len(in_chans[0])
     args = [binary, str(rate), str(len(in_chans)), str(in_len), str(out_len),
             str(plugin["scratch"]), str(mono)]
     args += [f"{v:.6f}" for v in values]
+    args += file_args()
     stdin_data = interleave(in_chans) if in_len else b""
     r = subprocess.run(args, input=stdin_data, capture_output=True, timeout=60)
     if r.returncode != 0:
@@ -277,7 +391,8 @@ def create_app(plugin_path, wav_arg=None, length=2.0):
         "genLen": max(0.01, length),
     }
     APP.clear()
-    APP.update(plugin=plugin, binary=binary, meta=meta, input=input_data)
+    APP.update(plugin=plugin, binary=binary, meta=meta, input=input_data,
+               dir=tempfile.TemporaryDirectory(prefix="ptfx-omm-"), files={}, saves={}, sec=None)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -301,6 +416,19 @@ def create_app(plugin_path, wav_arg=None, length=2.0):
                 self.wfile.write(data)
             elif self.path == "/meta":
                 self._json(APP["meta"])
+            elif urlsplit(self.path).path == "/download":
+                name = os.path.basename(parse_qs(urlsplit(self.path).query).get("name", [""])[0])
+                path = os.path.join(APP["dir"].name, "out", name)
+                if not name or not os.path.isfile(path):
+                    self._json({"error": "not found"}, 404)
+                    return
+                data = open(path, "rb").read()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
             else:
                 self._json({"error": "not found"}, 404)
 
@@ -311,6 +439,11 @@ def create_app(plugin_path, wav_arg=None, length=2.0):
                 try:
                     body = json.loads(raw or b"{}")
                     values = [float(v) for v in body.get("values", [])]
+                    APP["saves"].clear()
+                    shutil.rmtree(os.path.join(APP["dir"].name, "out"), ignore_errors=True)
+                    for k, v in (body.get("saves") or {}).items():
+                        resolve_save(int(k), v)
+                    values = run_values(values)
                 except Exception:
                     self._json({"error": "bad request"})
                     return
@@ -323,6 +456,7 @@ def create_app(plugin_path, wav_arg=None, length=2.0):
                         "rate": rate,
                         "channels": nch,
                         "b64": base64.b64encode(out).decode(),
+                        "written": written_files(),
                     })
                 except Exception as e:
                     self._json({"error": str(e)}, 500)
@@ -338,6 +472,13 @@ def create_app(plugin_path, wav_arg=None, length=2.0):
                     self._json(meta_in)
                 except Exception as e:
                     self._json({"error": f"bad input: {e}"}, 400)
+            elif self.path == "/file":
+                try:
+                    body = json.loads(raw or b"{}")
+                    self._json(store_param_file(int(body["index"]), body.get("name"),
+                                                base64.b64decode(body.get("b64", ""))))
+                except Exception as e:
+                    self._json({"error": f"bad file: {e}"}, 400)
             else:
                 self._json({"error": "not found"}, 404)
 
@@ -385,7 +526,11 @@ APP_HTML = r"""<!DOCTYPE html>
   .param input, .param select { grid-column: 1 / -1; grid-row: 2; width: 100%; }
   input[type=range] { margin: 2px 0; accent-color: var(--accent); cursor: pointer; }
   select { min-height: 36px; padding: 6px 8px; }
+  .param input[type=text] { min-height: 36px; padding: 6px 8px; background: #222c2f; border: 1px solid #415054; border-radius: 4px; color: var(--text); }
+  .param input[type=file] { color: var(--muted); font: 12px/1.4 ui-monospace, Menlo, monospace; }
   #status { min-height: 20px; padding: 16px 0; color: var(--muted); font: 12px/1.5 ui-monospace, Menlo, monospace; overflow-wrap: anywhere; }
+  #files { display: flex; flex-wrap: wrap; gap: 4px 16px; padding-bottom: 16px; }
+  #files a { color: var(--accent); font: 12px/1.5 ui-monospace, Menlo, monospace; }
   @media (max-width: 720px) {
     .shell { padding: 20px 16px; }
     .workspace { grid-template-columns: minmax(0, 1fr); }
@@ -419,6 +564,7 @@ APP_HTML = r"""<!DOCTYPE html>
   </section>
 </div>
 <div id="status" role="status" aria-live="polite"></div>
+<div id="files"></div>
 </main>
 <script>
 "use strict";
@@ -431,6 +577,7 @@ let view = "raw";
 let audioCtx = null, currentSrc = null, playing = false;
 let playStart = 0, playOffset = 0;
 const paramEls = [];
+const fileState = [];    // per file/save param: {value: 0|1, name}
 
 function b64ToArray(b64) {
   const bin = atob(b64);
@@ -612,6 +759,26 @@ function buildParams() {
       el.value = String(Math.min(p.options.length - 1, Math.round(p.default)));
       out.textContent = p.options[+el.value];
       el.addEventListener("change", () => out.textContent = p.options[+el.value]);
+    } else if (p.type === "w" || p.type === "s") {
+      // PARAM_FILE / PARAM_SAVE_FILE: the device opens GlobalFileBrowser here.
+      const ext = (p.unit || "").trim();
+      fileState[index] = { value: 0, name: "" };
+      el = document.createElement("input");
+      if (p.type === "w") {
+        el.type = "file";
+        if (ext) el.accept = ext[0] === "." ? ext : "." + ext;
+        el.addEventListener("change", () => pickFile(index, el, out));
+        out.textContent = "Select…";
+      } else {
+        el.type = "text";
+        el.placeholder = "name" + (ext || ".dat");
+        el.addEventListener("input", () => {
+          fileState[index].name = el.value.trim();
+          fileState[index].value = el.value.trim() ? 1 : 0;
+          out.textContent = fileState[index].value ? "Save…" : "no path";
+        });
+        out.textContent = "no path";
+      }
     } else {
       el = document.createElement("input"); el.type = "range";
       el.min = String(p.min); el.max = String(p.max); el.step = String(p.step);
@@ -627,14 +794,50 @@ function buildParams() {
   });
 }
 
+async function pickFile(index, el, out) {
+  const file = el.files[0];
+  el.value = "";
+  if (!file) return;
+  setStatus("loading " + file.name + "…");
+  try {
+    const u8 = new Uint8Array(await file.arrayBuffer());
+    const r = await (await fetch("/file", { method: "POST", body: JSON.stringify({
+      index, name: file.name, b64: b64FromBytes(u8) }) })).json();
+    if (r.error && r.ok === undefined) { setStatus("file error: " + r.error); return; }
+    fileState[index] = { value: r.ok ? 1 : 0, name: r.name };
+    out.textContent = r.ok ? r.name : "load failed";
+    setStatus(r.ok
+      ? (r.frames
+        ? "secondary sample: " + r.frames + " frames " + r.channels + "ch" + (r.truncated ? " (truncated to the 232 KB device buffer)" : "")
+        : r.name + " selected")
+      : "WAV decode failed — the device reports this parameter as 0 (" + r.error + ")");
+  } catch (e) {
+    setStatus("file failed: " + e);
+  }
+}
+
 function setStatus(t) { $("status").textContent = t; }
 
+function showWritten(files) {
+  const box = $("files");
+  box.textContent = "";
+  files.forEach(f => {
+    const a = document.createElement("a");
+    a.href = "/download?name=" + encodeURIComponent(f.name);
+    a.textContent = f.name + " (" + f.size + " B)";
+    box.appendChild(a);
+  });
+}
+
 async function run() {
-  const values = paramEls.map(el => parseFloat(el.value));
+  const values = META.params.map((p, i) =>
+    (p.type === "w" || p.type === "s") ? fileState[i].value : parseFloat(paramEls[i].value));
+  const saves = {};
+  META.params.forEach((p, i) => { if (p.type === "s" && fileState[i].value) saves[i] = fileState[i].name; });
   setStatus("processing…");
   $("runBtn").disabled = true;
   try {
-    const r = await (await fetch("/run", { method: "POST", body: JSON.stringify({ values }) })).json();
+    const r = await (await fetch("/run", { method: "POST", body: JSON.stringify({ values, saves }) })).json();
     if (r.error) { setStatus("error: " + r.error); return; }
     const d = int16ToFloat(b64ToArray(r.b64), r.channels);
     d.rate = r.rate;
@@ -647,7 +850,9 @@ async function run() {
     $("viewBtn").textContent = "View: Processed";
     playOffset = 0;
     draw();
-    setStatus(r.produced + " samples" + (r.produced < r.maxLen ? " (ended early: " + r.produced + "/" + r.maxLen + ")" : ""));
+    showWritten(r.written || []);
+    setStatus(r.produced + " samples" + (r.produced < r.maxLen ? " (ended early: " + r.produced + "/" + r.maxLen + ")" : "")
+      + ((r.written || []).length ? " — wrote " + r.written.map(f => f.name).join(", ") : ""));
   } catch (e) {
     setStatus("error: " + e);
   }
@@ -658,17 +863,32 @@ function parseWav(u8) {
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
   const tag = (o) => String.fromCharCode(u8[o], u8[o + 1], u8[o + 2], u8[o + 3]);
   if (tag(0) !== "RIFF" || tag(8) !== "WAVE") throw new Error("not a RIFF/WAVE file");
-  let off = 12, rate = 0, nch = 0, bps = 0, dataOff = -1, dataSz = 0;
+  let off = 12, rate = 0, nch = 0, bps = 0, fmt = 0, dataOff = -1, dataSz = 0;
   while (off + 8 <= u8.length) {
     const id = tag(off), sz = dv.getUint32(off + 4, true);
-    if (id === "fmt ") { nch = dv.getUint16(off + 10, true); rate = dv.getUint32(off + 12, true); bps = dv.getUint16(off + 22, true); }
+    if (id === "fmt ") { fmt = dv.getUint16(off + 8, true); nch = dv.getUint16(off + 10, true); rate = dv.getUint32(off + 12, true); bps = dv.getUint16(off + 22, true); }
     else if (id === "data") { dataOff = off + 8; dataSz = sz; }
     off += 8 + sz + (sz & 1);
   }
   if (dataOff < 0 || !rate || !nch) throw new Error("no data chunk");
-  if (bps !== 16) throw new Error("need 16-bit PCM WAV (got " + bps + "-bit)");
   // Respect the declared data chunk size; some writers append trailing junk.
-  return { rate, nch, pcm: u8.subarray(dataOff, Math.min(u8.length, dataOff + dataSz)) };
+  const src = u8.subarray(dataOff, Math.min(u8.length, dataOff + dataSz));
+  if (fmt === 1 && bps === 16) return { rate, nch, pcm: src };
+  // Convert anything else to the int16 interleaved PCM the server expects.
+  if (!((fmt === 1 && [8, 24, 32].includes(bps)) || (fmt === 3 && bps === 32)))
+    throw new Error("unsupported WAV (format " + fmt + ", " + bps + "-bit)");
+  const sv = new DataView(src.buffer, src.byteOffset, src.byteLength);
+  const bytes = bps / 8, count = Math.floor(src.length / bytes / nch) * nch;
+  const out = new Int16Array(count);
+  for (let i = 0; i < count; i++) {
+    const p = i * bytes;
+    if (fmt === 3) out[i] = Math.round(Math.max(-1, Math.min(1, sv.getFloat32(p, true))) * 32767);
+    else if (bps === 8) out[i] = (src[p] - 128) << 8;
+    else if (bps === 16) out[i] = sv.getInt16(p, true);
+    else if (bps === 24) out[i] = sv.getInt16(p + 1, true);
+    else out[i] = sv.getInt16(p + 2, true);
+  }
+  return { rate, nch, pcm: new Uint8Array(out.buffer) };
 }
 
 async function onFile(e) {

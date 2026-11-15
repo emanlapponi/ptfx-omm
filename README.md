@@ -46,6 +46,27 @@ PTFX_SDK=/path/to/tracker-ce/editor-fx-sdk
 
 Official Polyend tracker-ce repo: https://github.com/polyend/tracker-ce
 
+## File and save parameters
+
+Plugins can declare `PTFX_PARAM_FILE(label, ext)` (pick an input file) and
+`PTFX_PARAM_SAVE_FILE(label, ext)` (pick an output path). The harness mirrors
+the firmware:
+
+- **File**: the browser uploads the picked file to a per-run temp dir, and
+  `host->get_selected_file_path(i)` returns it. `read_file()` reads it. A
+  `.wav` (or no extension) is also decoded into the secondary sample, returned
+  by `get_secondary_sample()`. Like the device, it is interleaved int16,
+  truncated to 232 KB, and a new `.wav` replaces the previous one. The
+  parameter value is 1.0 once picked, or 0.0 if the WAV failed to decode.
+- **Save**: type a file name in the browser. `write_file()` writes it into the
+  app's output dir, and the file is listed under the Run status for download.
+  Nothing is written until a name is given, and the output dir is cleared
+  before each run.
+
+Shortcut: `.wav` decoding handles PCM only (8/16/24/32-bit). 32-bit float
+WAVs are rejected. `.ptp` presets are firmware-only (the plugin never sees
+them), so the harness does not load or save them.
+
 ## Install
 
 With [uv](https://docs.astral.sh/uv/) installed:

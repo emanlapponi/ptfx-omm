@@ -67,7 +67,8 @@ def app_factory(tmp_path):
     apps = []
 
     def factory(plugin, wav_path=None, length=2.0):
-        app = A.create_app(os.path.join(SDK, "effects", plugin), wav_path, length)
+        path = plugin if os.path.isabs(plugin) else os.path.join(SDK, "effects", plugin)
+        app = A.create_app(path, wav_path, length)
         apps.append(app)
         return app
 
@@ -213,3 +214,92 @@ def test_existing_stereo_remains_stereo(app_factory, wav):
     r = post(base + "/run", {"values": [9, -6]})
     assert r.get("channels") == 2
     assert len(base64.b64decode(r["b64"])) == N * 4
+
+
+FILE_PARAM_PLUGIN = r'''
+// PTFX_NAME: File Test
+// PTFX_AUTHOR: ptfx-omm
+// PTFX_FLAGS: EFFECT
+// PTFX_SCRATCH: 0
+
+#include "tracker_plugin.h"
+
+const PluginParam PLUGIN_PARAMS[3] = {
+    PTFX_PARAM_FILE("Src", ".wav"),
+    PTFX_PARAM_FLOAT("Gain", 0.0f, 1.0f, 1.0f, 0.01f, ""),
+    PTFX_PARAM_SAVE_FILE("Export", ".dat")
+};
+
+static const PtfxHostApi* s_host = 0;
+static const int16_t* s_sec = 0;
+static uint32_t s_frames = 0;
+static uint8_t s_ch = 0;
+static float s_gain = 1.0f;
+static uint32_t s_pos = 0;  // absolute frame cursor: process_block gets chunks
+
+void plugin_init(void* scratch_mem, uint32_t scratch_size, const PtfxHostApi* host) {
+    (void)scratch_mem; (void)scratch_size;
+    s_host = host;
+    s_pos = 0;
+    s_sec = (host && host->get_secondary_sample)
+          ? host->get_secondary_sample(&s_frames, &s_ch) : 0;
+}
+
+void plugin_set_param(uint8_t index, float value) {
+    if (index == 1) s_gain = value;
+    if (index == 2 && value > 0.5f && s_host && s_sec &&
+        s_host->get_selected_file_path && s_host->read_file && s_host->write_file) {
+        const char* src = s_host->get_selected_file_path(0);
+        const char* dst = s_host->get_selected_file_path(2);
+        uint8_t blob[4 + 4 * sizeof(int16_t)];
+        s_host->memset(blob, 0, sizeof(blob));
+        if (src[0]) s_host->read_file(src, blob, 4);
+        s_host->memcpy(blob + 4, s_sec, 4 * sizeof(int16_t));
+        s_host->write_file(dst, blob, sizeof(blob));
+    }
+}
+
+int32_t plugin_process_block(const int16_t** in, int16_t** out, uint32_t samples, uint8_t channels) {
+    (void)in; (void)channels;
+    if (!out || !out[0]) return 0;
+    for (uint32_t i = 0; i < samples; i++) {
+        int32_t v = (s_sec && s_frames) ? s_sec[((s_pos + i) % s_frames) * s_ch] : 0;
+        out[0][i] = SATURATE_16BIT((int32_t)(v * s_gain));
+    }
+    s_pos += samples;
+    return (int32_t)samples;
+}
+'''
+
+
+def test_file_and_save_params(app_factory, tmp_path):
+    # 5) PARAM_FILE / PARAM_SAVE_FILE: picked file -> secondary sample + path,
+    #    save param -> write_file() into the app out dir, downloadable.
+    src = tmp_path / "file_param.c"
+    src.write_text(FILE_PARAM_PLUGIN)
+    mono_wav = str(tmp_path / "mono.wav")
+    make_sine_wav(mono_wav, 1)
+    pcm = open(mono_wav, "rb").read()
+    pcm = pcm[pcm.index(b"data") + 8:]
+
+    app = app_factory(str(src), mono_wav)
+    base = f"http://127.0.0.1:{app['port']}"
+    meta = json.loads(get(base + "/meta")[1])
+    assert [p["type"] for p in meta["params"]] == ["w", "f", "s"]
+    assert meta["params"][0]["unit"] == ".wav" and meta["params"][2]["unit"] == ".dat"
+
+    r = post(base + "/run", {"values": [0, 1, 0]})
+    assert r.get("produced") == N and base64.b64decode(r["b64"]) == b"\0" * (N * 2)
+    assert r.get("written") == []
+
+    r = post(base + "/file", {"index": 0, "name": "mono.wav",
+                              "b64": base64.b64encode(open(mono_wav, "rb").read()).decode()})
+    assert r.get("ok") and r.get("frames") == N and r.get("channels") == 1
+
+    r = post(base + "/run", {"values": [0, 1, 0], "saves": {"2": "dump"}})
+    assert base64.b64decode(r["b64"]) == pcm
+    assert r.get("written") == [{"name": "dump.dat", "size": 12}]
+    assert get(base + "/download?name=dump.dat")[1] == b"RIFF" + pcm[:8]
+    with pytest.raises(urllib.error.HTTPError) as e:
+        get(base + "/download?name=../sec.pcm")  # only out/ files are served
+    assert e.value.code == 404

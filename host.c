@@ -1,5 +1,6 @@
 // PTFX native test host: runs a plugin on raw int16 PCM (stdin->stdout).
 // Args: host <sample_rate> <channels> <in_len> <out_len> <scratch> <mono> <param0> [param1 ...]
+//       [--file <index> <path>]... [--sec <raw_int16_path> <frames> <channels>]
 // Prints "PTFX_OUT_BYTES <n>" on stderr where n is the real processed length.
 #include <math.h>
 #include <stdint.h>
@@ -24,6 +25,61 @@ static void set_extra_samples(uint32_t prepend, uint32_t append) {
     g_extra_total = prepend + append;
 }
 
+// File params: --file <index> <path> mirrors the firmware's per-parameter
+// selection; get_selected_file_path() returns "" when nothing was picked.
+static const char* g_paths[MAX_PARAMS] = {0};
+
+static const char* get_selected_file_path(uint8_t param_index) {
+    if (param_index >= MAX_PARAMS || !g_paths[param_index]) return "";
+    return g_paths[param_index];
+}
+
+static int32_t read_file(const char* path, void* buffer, uint32_t max_bytes) {
+    if (!path || !path[0] || !buffer || !max_bytes) return -1;
+    FILE* f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t got = fread(buffer, 1, max_bytes, f);
+    fclose(f);
+    return (int32_t)got;
+}
+
+static int32_t write_file(const char* path, const void* buffer, uint32_t num_bytes) {
+    if (!path || !path[0] || !buffer) return -1;
+    FILE* f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t put = num_bytes ? fwrite(buffer, 1, num_bytes, f) : 0;
+    fclose(f);
+    return (int32_t)put;
+}
+
+// Secondary sample: --sec hands over the already-decoded interleaved int16
+// frames the firmware would place in [512 KB .. 744 KB].
+static const int16_t* g_sec = 0;
+static uint32_t g_sec_frames = 0;
+static uint8_t g_sec_channels = 0;
+
+static const int16_t* get_secondary_sample(uint32_t* out_frames, uint8_t* out_channels) {
+    if (out_frames) *out_frames = g_sec_frames;
+    if (out_channels) *out_channels = g_sec_channels;
+    return g_sec_frames ? g_sec : 0;
+}
+
+static int load_secondary(const char* path, uint32_t frames, uint32_t channels) {
+    if (!frames || (channels != 1 && channels != 2)) return 0;
+    int16_t* buf = malloc((size_t)frames * channels * sizeof(int16_t));
+    if (!buf) return 0;
+    FILE* f = fopen(path, "rb");
+    if (!f) { free(buf); return 0; }
+    size_t want = (size_t)frames * channels * sizeof(int16_t);
+    size_t got = fread(buf, 1, want, f);
+    fclose(f);
+    if (got != want) { free(buf); return 0; }
+    g_sec = buf;
+    g_sec_frames = frames;
+    g_sec_channels = (uint8_t)channels;
+    return 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 8) {
         fprintf(stderr, "usage: host <rate> <channels> <in_len> <out_len> <scratch> <mono> <params...>\n");
@@ -43,8 +99,20 @@ int main(int argc, char** argv) {
 
     float params[MAX_PARAMS] = {0};
     int num_params = 0;
-    for (int i = 7; i < argc && num_params < MAX_PARAMS; i++) {
-        params[num_params++] = (float)atof(argv[i]);
+    for (int i = 7; i < argc; ) {
+        if (!strcmp(argv[i], "--file") && i + 2 < argc) {
+            int idx = atoi(argv[i + 1]);
+            if (idx >= 0 && idx < MAX_PARAMS) g_paths[idx] = argv[i + 2];
+            i += 3;
+        } else if (!strcmp(argv[i], "--sec") && i + 3 < argc) {
+            load_secondary(argv[i + 1], (uint32_t)strtoul(argv[i + 2], 0, 10),
+                           (uint32_t)strtoul(argv[i + 3], 0, 10));
+            i += 4;
+        } else if (num_params < MAX_PARAMS) {
+            params[num_params++] = (float)atof(argv[i++]);
+        } else {
+            i++;
+        }
     }
 
     g_host.sample_rate = sample_rate;
@@ -64,6 +132,10 @@ int main(int argc, char** argv) {
     g_host.memset = memset;
     g_host.rand = rand;
     g_host.set_extra_samples = set_extra_samples;
+    g_host.read_file = read_file;
+    g_host.write_file = write_file;
+    g_host.get_secondary_sample = get_secondary_sample;
+    g_host.get_selected_file_path = get_selected_file_path;
 
     // Input is channel-interleaved on stdin; firmware hands plugins contiguous
     // per-channel pointers, so de-interleave here.
